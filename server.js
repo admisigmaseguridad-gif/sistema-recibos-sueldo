@@ -3,6 +3,7 @@ const cors = require('cors');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 const JSZip = require('jszip');
 
 // Importar procesador de PDFs y firmador existentes
@@ -10,15 +11,26 @@ const { processPdfFile } = require('./services/pdfProcessor');
 const { signReceipt } = require('./services/signer');
 
 // ==========================================
-// SERVICIO DE AUTENTICACIÓN INTEGRADO
+// SERVICIO DE AUTENTICACIÓN INTEGRADO (SCRYPT)
 // ==========================================
 const AUTH_FILE = path.join(__dirname, 'storage', 'auth.json');
-const ENV_PASSWORD = (process.env.ADMIN_PASSWORD || process.env.ADMIN_PIN || '').trim();
-const DEFAULT_PASSWORD = ENV_PASSWORD || 'admin1234';
+const DEFAULT_SALT = 'c0606f6c5915085a718fd9c5373bd34e';
+const DEFAULT_HASH = '142557953348a168f55e33de4cce3616b9ce5d567cafd90319c44c530a797938';
+
+function hashPassword(plain, salt) {
+    return crypto.scryptSync(plain, salt, 32).toString('hex');
+}
+
+function safeEqualHex(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    return crypto.timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'));
+}
 
 class AuthService {
     constructor() {
-        this.password = DEFAULT_PASSWORD;
+        this.salt = DEFAULT_SALT;
+        this.passwordHash = DEFAULT_HASH;
+        this.plainPassword = null;
         this.load();
     }
 
@@ -26,8 +38,14 @@ class AuthService {
         try {
             if (fs.existsSync(AUTH_FILE)) {
                 const data = JSON.parse(fs.readFileSync(AUTH_FILE, 'utf-8'));
+                if (data && data.passwordHash && data.salt) {
+                    this.salt = data.salt;
+                    this.passwordHash = data.passwordHash;
+                    this.plainPassword = null;
+                    return;
+                }
                 if (data && data.password) {
-                    this.password = data.password;
+                    this.plainPassword = data.password;
                     return;
                 }
             }
@@ -41,7 +59,11 @@ class AuthService {
         try {
             const dir = path.dirname(AUTH_FILE);
             if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-            fs.writeFileSync(AUTH_FILE, JSON.stringify({ password: this.password, updatedAt: new Date().toISOString() }, null, 2), 'utf-8');
+            fs.writeFileSync(AUTH_FILE, JSON.stringify({
+                salt: this.salt,
+                passwordHash: this.passwordHash,
+                updatedAt: new Date().toISOString()
+            }, null, 2), 'utf-8');
         } catch (e) {
             console.error('Error al guardar auth.json:', e);
         }
@@ -51,7 +73,10 @@ class AuthService {
         if (!input) return false;
         const trimmed = input.toString().trim();
         const envPass = (process.env.ADMIN_PASSWORD || process.env.ADMIN_PIN || '').trim();
-        return trimmed === this.password || (envPass.length > 0 && trimmed === envPass);
+        if (envPass.length > 0 && trimmed === envPass) return true;
+        if (this.plainPassword && trimmed === this.plainPassword) return true;
+        const computed = hashPassword(trimmed, this.salt);
+        return safeEqualHex(computed, this.passwordHash);
     }
 
     changePassword(currentPass, newPass) {
@@ -61,7 +86,9 @@ class AuthService {
         if (!newPass || newPass.trim().length < 4) {
             return { success: false, error: 'La nueva contraseña debe tener al menos 4 caracteres.' };
         }
-        this.password = newPass.trim();
+        this.salt = crypto.randomBytes(16).toString('hex');
+        this.passwordHash = hashPassword(newPass.trim(), this.salt);
+        this.plainPassword = null;
         this.save();
         return { success: true };
     }
